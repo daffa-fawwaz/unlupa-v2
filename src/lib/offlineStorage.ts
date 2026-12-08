@@ -234,55 +234,90 @@ export async function cacheJuzOffline(
 }
 
 /**
- * Offline Sync Queue Management
+ * Offline Mutation Queue
+ *
+ * Stores only mutations whose server request actually failed. Each record owns
+ * a stable `id` that doubles as the server-side idempotency key, so a retried
+ * mutation can never be applied twice.
  */
-export interface OfflineReviewRecord {
+export type OfflineMutationKind =
+  | "quran_review"
+  | "quran_activate"
+  | "quran_deactivate";
+
+export interface OfflineMutationFeedback {
+  notes?: string;
+  issueTypes?: string[];
+  problemAyahs?: string;
+}
+
+export interface OfflineMutation {
   id: string;
-  type: "quran" | "personal";
-  pageOrItemId: number | string;
-  rating: number;
-  timestamp: string;
-  synced: boolean;
+  kind: OfflineMutationKind;
+  /** Backend user id, keeps one account's queue out of another account's sync. */
+  userId: string;
+  pageNumber: number;
+  rating?: 1 | 2 | 3;
+  feedback?: OfflineMutationFeedback;
+  /** When the user actually performed the action (ISO string). */
+  occurredAt: string;
 }
 
-export function logOfflineReview(
-  type: "quran" | "personal",
-  pageOrItemId: number | string,
-  rating: number,
-): void {
-  if (typeof window === "undefined") return;
-
-  try {
-    const existing: OfflineReviewRecord[] = JSON.parse(
-      localStorage.getItem(QUEUE_STORAGE_KEY) || "[]",
-    );
-    const newRecord: OfflineReviewRecord = {
-      id: `rev_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-      type,
-      pageOrItemId,
-      rating,
-      timestamp: new Date().toISOString(),
-      synced: false,
-    };
-    existing.push(newRecord);
-    localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(existing));
-  } catch (e) {
-    console.error("Error logging offline review", e);
-  }
-}
-
-export function getOfflineQueue(): OfflineReviewRecord[] {
+function readMutationQueue(): OfflineMutation[] {
   if (typeof window === "undefined") return [];
   try {
-    return JSON.parse(localStorage.getItem(QUEUE_STORAGE_KEY) || "[]");
+    const parsed = JSON.parse(
+      localStorage.getItem(QUEUE_STORAGE_KEY) || "[]",
+    );
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (entry): entry is OfflineMutation =>
+        Boolean(entry) &&
+        typeof entry.id === "string" &&
+        typeof entry.userId === "string" &&
+        typeof entry.pageNumber === "number" &&
+        typeof entry.occurredAt === "string" &&
+        typeof entry.kind === "string",
+    );
   } catch {
     return [];
   }
 }
 
-export function clearOfflineQueue(): void {
+function writeMutationQueue(queue: OfflineMutation[]): void {
   if (typeof window === "undefined") return;
-  localStorage.removeItem(QUEUE_STORAGE_KEY);
+  try {
+    if (queue.length === 0) {
+      localStorage.removeItem(QUEUE_STORAGE_KEY);
+    } else {
+      localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(queue));
+    }
+  } catch (e) {
+    console.error("Error writing offline mutation queue", e);
+  }
+}
+
+export function createMutationId(prefix = "mut"): string {
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).substring(2, 10)}`;
+}
+
+export function enqueueOfflineMutation(mutation: OfflineMutation): void {
+  const queue = readMutationQueue();
+  if (queue.some((entry) => entry.id === mutation.id)) return;
+  queue.push(mutation);
+  queue.sort(
+    (a, b) =>
+      new Date(a.occurredAt).getTime() - new Date(b.occurredAt).getTime(),
+  );
+  writeMutationQueue(queue);
+}
+
+export function getOfflineMutations(userId: string): OfflineMutation[] {
+  return readMutationQueue().filter((entry) => entry.userId === userId);
+}
+
+export function removeOfflineMutation(id: string): void {
+  writeMutationQueue(readMutationQueue().filter((entry) => entry.id !== id));
 }
 
 /**

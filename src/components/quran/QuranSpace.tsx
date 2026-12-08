@@ -18,6 +18,7 @@ import {
 import { QuranPageItem } from "../../types";
 import { QuranReviewModal } from "./QuranReviewModal";
 import { MushafPageViewerModal } from "./MushafPageViewerModal";
+import { QuranJuzPrintSheet } from "./QuranJuzPrintSheet";
 import { MapanScheduleModal } from "./MapanScheduleModal";
 import { QuranPageFeedbackModal } from "./QuranPageFeedbackModal";
 import { QuranPageCard } from "./QuranPageCard";
@@ -53,6 +54,8 @@ import {
   List,
   HardDrive,
   CloudDownload,
+  BookOpen,
+  Printer,
   Loader2,
   Flame,
   Brain,
@@ -92,6 +95,9 @@ export const QuranSpace: React.FC = () => {
     activateQuranPage,
     deactivateQuranPage,
     reviewQuranPage,
+    quranSyncStatus,
+    pendingQuranSyncCount,
+    syncQuranNow,
     language,
     quranSpaceCode,
     userProfile,
@@ -229,6 +235,7 @@ export const QuranSpace: React.FC = () => {
   const [isQuranSearchOpen, setIsQuranSearchOpen] = useState(false);
   const [isJoinClassOpen, setIsJoinClassOpen] = useState(false);
   const [isDownloadModalOpen, setIsDownloadModalOpen] = useState(false);
+  const [printJuzNumber, setPrintJuzNumber] = useState<number | null>(null);
   const [isDownloadingAll, setIsDownloadingAll] = useState(false);
   const [downloadingJuzNumber, setDownloadingJuzNumber] = useState<
     number | null
@@ -240,6 +247,10 @@ export const QuranSpace: React.FC = () => {
   const [downloadAllProgress, setDownloadAllProgress] = useState<{
     current: number;
     total: number;
+  } | null>(null);
+  const [downloadNotice, setDownloadNotice] = useState<{
+    text: string;
+    ok: boolean;
   } | null>(null);
   const [isMoreMenuOpen, setIsMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement>(null);
@@ -282,16 +293,17 @@ export const QuranSpace: React.FC = () => {
     }
     setIsDownloadingAll(false);
     setDownloadAllProgress(null);
-    alert(
-      failedPages === 0
-        ? language === "en"
-          ? "All 30 Juz downloaded successfully for offline reading!"
-          : "Semua 30 Juz berhasil diunduh untuk dibaca secara offline!"
-        : language === "en"
-          ? `Download finished, but ${failedPages} pages could not be saved. Please try again while connected to the internet.`
-          : `Unduhan selesai, tetapi ${failedPages} halaman belum berhasil disimpan. Silakan coba lagi saat terhubung ke internet.`,
-    );
-    if (failedPages === 0) setIsDownloadModalOpen(false);
+    setDownloadNotice({
+      ok: failedPages === 0,
+      text:
+        failedPages === 0
+          ? language === "en"
+            ? "All 30 Juz are saved and available offline."
+            : "Semua 30 Juz tersimpan dan siap dibaca offline."
+          : language === "en"
+            ? `Download finished, but ${failedPages} pages could not be saved. Try again while connected to the internet.`
+            : `Unduhan selesai, tetapi ${failedPages} halaman belum berhasil disimpan. Coba lagi saat terhubung ke internet.`,
+    });
   };
 
   useEffect(() => {
@@ -356,14 +368,37 @@ export const QuranSpace: React.FC = () => {
     setDownloadingJuzNumber(juzNumber);
     setListDownloadProgress({ current: 0, total: 20 });
     try {
-      await cacheJuzOffline(juzNumber, (current, total) => {
+      const result = await cacheJuzOffline(juzNumber, (current, total) => {
         setListDownloadProgress({ current, total });
       });
       const status = await getJuzOfflineStatus(juzNumber);
       setJuzOfflineStatuses((prev) => ({ ...prev, [juzNumber]: status }));
+      setDownloadNotice({
+        ok: result.failed === 0,
+        text:
+          result.failed === 0
+            ? language === "en"
+              ? `Juz ${juzNumber} is saved and available offline.`
+              : `Juz ${juzNumber} tersimpan dan siap dibaca offline.`
+            : language === "en"
+              ? `Juz ${juzNumber}: ${result.failed} pages failed to save. Try again while connected.`
+              : `Juz ${juzNumber}: ${result.failed} halaman gagal disimpan. Coba lagi saat terhubung.`,
+      });
     } finally {
       setDownloadingJuzNumber(null);
       setListDownloadProgress(null);
+    }
+  };
+
+  // Jump straight to a downloaded Juz so saved pages are easy to find again
+  const openJuzForReading = (juzNumber: number) => {
+    const juz = JUZ_LIST.find((j) => j.juzNumber === juzNumber);
+    setIsDownloadModalOpen(false);
+    setDownloadNotice(null);
+    setSelectedJuzNumber(juzNumber);
+    if (juz) {
+      setPageRange({ from: juz.startPage, to: juz.startPage });
+      setPreviewPageNumber(juz.startPage);
     }
   };
 
@@ -676,6 +711,20 @@ export const QuranSpace: React.FC = () => {
   const fullyCachedJuzCount = Object.values(juzOfflineStatuses).filter(
     (status) => status.isFullyCached,
   ).length;
+  const firstCachedJuz = JUZ_LIST.find(
+    (juz) => juzOfflineStatuses[juz.juzNumber]?.isFullyCached,
+  );
+  const previewPageItem =
+    previewPageNumber !== null
+      ? quranPages.find((page) => page.pageNumber === previewPageNumber)
+      : undefined;
+  const isPreviewPageDue = previewPageItem
+    ? isDue(
+        previewPageItem.fsrsData.nextReview,
+        previewPageItem.isActive,
+        previewPageItem.fsrsData.lastReview,
+      )
+    : false;
 
   return (
     <div className="space-y-4 pb-20 md:pb-10 max-w-5xl mx-auto">
@@ -697,6 +746,65 @@ export const QuranSpace: React.FC = () => {
             >
               30 Juz
             </span>
+
+            {/* Cross-device sync state: pending reviews are replayed automatically */}
+            <button
+              type="button"
+              onClick={() => void syncQuranNow()}
+              disabled={quranSyncStatus === "syncing"}
+              aria-live="polite"
+              title={
+                quranSyncStatus === "synced"
+                  ? language === "en"
+                    ? "Progress is saved to the server. Tap to refresh from other devices."
+                    : "Progres sudah tersimpan di server. Ketuk untuk mengambil data terbaru dari perangkat lain."
+                  : quranSyncStatus === "syncing"
+                    ? language === "en"
+                      ? "Syncing progress..."
+                      : "Menyinkronkan progres..."
+                    : quranSyncStatus === "error"
+                      ? language === "en"
+                        ? "Sync failed. Tap to retry."
+                        : "Sinkronisasi gagal. Ketuk untuk mencoba lagi."
+                      : language === "en"
+                        ? `${pendingQuranSyncCount} change(s) waiting to sync. Tap to retry.`
+                        : `${pendingQuranSyncCount} perubahan menunggu sinkronisasi. Ketuk untuk mencoba lagi.`
+              }
+              className={`flex items-center gap-1 px-1.5 sm:px-2.5 h-7 sm:h-9 rounded-xl sm:rounded-2xl text-[10px] sm:text-[11px] font-bold shrink-0 shadow-2xs border transition-colors cursor-pointer disabled:cursor-wait ${
+                quranSyncStatus === "synced"
+                  ? "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 border-emerald-200/70 dark:border-emerald-800/60"
+                  : quranSyncStatus === "syncing"
+                    ? "bg-sky-50 dark:bg-sky-950/40 text-sky-600 dark:text-sky-400 border-sky-200/70 dark:border-sky-800/60"
+                    : quranSyncStatus === "error"
+                      ? "bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 border-rose-200/70 dark:border-rose-800/60"
+                      : "bg-amber-50 dark:bg-amber-950/40 text-amber-600 dark:text-amber-400 border-amber-200/70 dark:border-amber-800/60"
+              }`}
+            >
+              {quranSyncStatus === "syncing" ? (
+                <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+              ) : quranSyncStatus === "synced" ? (
+                <CheckCircle2 className="w-3 h-3 shrink-0" />
+              ) : (
+                <RotateCcw className="w-3 h-3 shrink-0" />
+              )}
+              <span className="hidden sm:inline whitespace-nowrap">
+                {quranSyncStatus === "synced"
+                  ? language === "en"
+                    ? "Synced"
+                    : "Tersinkron"
+                  : quranSyncStatus === "syncing"
+                    ? language === "en"
+                      ? "Syncing"
+                      : "Menyinkronkan"
+                    : quranSyncStatus === "error"
+                      ? language === "en"
+                        ? "Sync failed"
+                        : "Gagal sinkron"
+                      : language === "en"
+                        ? `Pending (${pendingQuranSyncCount})`
+                        : `Menunggu (${pendingQuranSyncCount})`}
+              </span>
+            </button>
           </div>
 
           {/* Right: Unified Search Trigger Bar and Contextual Options Menu */}
@@ -791,6 +899,7 @@ export const QuranSpace: React.FC = () => {
                   <button
                     onClick={() => {
                       setIsMoreMenuOpen(false);
+                      setDownloadNotice(null);
                       setIsDownloadModalOpen(true);
                     }}
                     className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors text-left group cursor-pointer"
@@ -851,36 +960,89 @@ export const QuranSpace: React.FC = () => {
             }
           />
 
-          <div className="card card-sm card-border border-base-300/60 bg-base-100/70 shadow-sm">
-            <div className="card-body flex-row items-center justify-between gap-3 p-3 sm:p-4">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-9 h-9 rounded-xl bg-info/15 text-info flex items-center justify-center shrink-0">
-                  <HardDrive className="w-4.5 h-4.5" />
-                </div>
-                <div className="min-w-0">
-                  <h2 className="card-title text-sm text-base-content">
-                    {language === "en"
-                      ? "Offline Quran"
-                      : "Al-Qur'an Offline"}
-                  </h2>
-                  <p className="text-[10.5px] text-base-content/60 truncate">
-                    {fullyCachedJuzCount}/30{" "}
-                    {language === "en"
-                      ? "Juz available offline"
-                      : "Juz tersedia offline"}
-                  </p>
-                </div>
+          <div className="neumorph-card p-3 sm:p-4 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+              <div className="w-9 h-9 rounded-xl bg-sky-50 dark:bg-sky-950/40 text-[#0EA5E9] flex items-center justify-center shrink-0">
+                <HardDrive className="w-4.5 h-4.5" />
               </div>
               <button
                 type="button"
-                onClick={() => setIsDownloadModalOpen(true)}
-                className="btn btn-sm btn-info rounded-xl shrink-0"
+                onClick={() => {
+                  setDownloadNotice(null);
+                  setIsDownloadModalOpen(true);
+                }}
+                className="min-w-0 text-left cursor-pointer"
+                title={
+                  language === "en"
+                    ? "Open offline manager"
+                    : "Buka kelola unduhan offline"
+                }
               >
-                <CloudDownload className="w-4 h-4" />
+                <h2 className="text-sm font-black text-[#18234A] dark:text-[#F8FAFC]">
+                  {language === "en" ? "Offline Quran" : "Al-Qur'an Offline"}
+                </h2>
+                <p className="text-[10.5px] text-[#5E6D88] dark:text-[#94A3B8] truncate">
+                  {fullyCachedJuzCount}/30{" "}
+                  {language === "en"
+                    ? "Juz available offline"
+                    : "Juz tersedia offline"}
+                </p>
+              </button>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {firstCachedJuz && (
+                <button
+                  type="button"
+                  onClick={() => openJuzForReading(firstCachedJuz.juzNumber)}
+                  className="flex items-center justify-center gap-1 px-2.5 sm:px-3 h-9 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 border border-emerald-200/70 dark:border-emerald-800/60 text-[11px] sm:text-xs font-bold shrink-0 cursor-pointer hover:bg-emerald-100 dark:hover:bg-emerald-900/40 transition-colors"
+                  title={
+                    language === "en"
+                      ? `Read Juz ${firstCachedJuz.juzNumber} offline`
+                      : `Baca Juz ${firstCachedJuz.juzNumber} offline`
+                  }
+                >
+                  <BookOpen className="w-4 h-4 shrink-0" />
+                  <span className="hidden sm:inline">
+                    {language === "en" ? "Read" : "Baca"}
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setDownloadNotice(null);
+                  setIsDownloadModalOpen(true);
+                }}
+                className="flex items-center justify-center gap-1.5 px-2.5 sm:px-4 h-9 rounded-xl clay-btn-primary text-white text-[11px] sm:text-xs font-bold shrink-0 cursor-pointer"
+                title={
+                  language === "en"
+                    ? "Download the Quran for offline reading"
+                    : "Unduh Al-Qur'an untuk dibaca offline"
+                }
+              >
+                {isDownloadingAll ? (
+                  <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+                ) : (
+                  <CloudDownload className="w-4 h-4 shrink-0" />
+                )}
                 <span className="hidden sm:inline">
-                  {language === "en" ? "Download 30 Juz" : "Unduh 30 Juz"}
+                  {isDownloadingAll
+                    ? language === "en"
+                      ? `Downloading ${downloadAllProgress?.current || 0}/30`
+                      : `Mengunduh ${downloadAllProgress?.current || 0}/30`
+                    : downloadingJuzNumber !== null
+                      ? language === "en"
+                        ? `Saving Juz ${downloadingJuzNumber}`
+                        : `Menyimpan Juz ${downloadingJuzNumber}`
+                      : language === "en"
+                        ? "Download 30 Juz"
+                        : "Unduh 30 Juz"}
                 </span>
-                <span className="sm:hidden">30 Juz</span>
+                <span className="sm:hidden">
+                  {isDownloadingAll
+                    ? `${downloadAllProgress?.current || 0}/30`
+                    : "30 Juz"}
+                </span>
               </button>
             </div>
           </div>
@@ -940,6 +1102,26 @@ export const QuranSpace: React.FC = () => {
                       </span>
                       <button
                         type="button"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          setPrintJuzNumber(juz.juzNumber);
+                        }}
+                        className="w-7 h-7 rounded-lg flex items-center justify-center bg-slate-100 text-slate-600 dark:bg-slate-700/60 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+                        title={
+                          language === "en"
+                            ? `Print Juz ${juz.juzNumber} sheet`
+                            : `Cetak lembar Juz ${juz.juzNumber}`
+                        }
+                        aria-label={
+                          language === "en"
+                            ? `Print Juz ${juz.juzNumber} sheet`
+                            : `Cetak lembar Juz ${juz.juzNumber}`
+                        }
+                      >
+                        <Printer className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
                         disabled={
                           isDownloadingAll ||
                           (downloadingJuzNumber !== null &&
@@ -947,41 +1129,56 @@ export const QuranSpace: React.FC = () => {
                         }
                         onClick={(event) => {
                           event.stopPropagation();
-                          if (!offlineStatus?.isFullyCached) {
+                          if (offlineStatus?.isFullyCached) {
+                            openJuzForReading(juz.juzNumber);
+                          } else {
                             handleDownloadJuzFromList(juz.juzNumber);
                           }
                         }}
-                        className={`btn btn-xs btn-circle border-0 ${
+                        className={`flex items-center justify-center gap-1 h-7 rounded-lg px-1.5 sm:px-2 text-[9px] sm:text-[10px] font-bold transition-colors cursor-pointer disabled:opacity-60 ${
                           offlineStatus?.isFullyCached
-                            ? "bg-success/15 text-success"
-                            : "bg-info/15 text-info hover:bg-info/25"
+                            ? "bg-emerald-50 text-emerald-600 dark:bg-emerald-950/40 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-900/40"
+                            : "bg-sky-50 text-[#0EA5E9] dark:bg-sky-950/40 hover:bg-sky-100 dark:hover:bg-sky-900/40"
                         }`}
                         title={
                           offlineStatus?.isFullyCached
                             ? language === "en"
-                              ? `Juz ${juz.juzNumber} is available offline`
-                              : `Juz ${juz.juzNumber} sudah tersedia offline`
+                              ? `Read Juz ${juz.juzNumber} offline`
+                              : `Baca Juz ${juz.juzNumber} offline`
                             : language === "en"
                               ? `Download Juz ${juz.juzNumber}`
                               : `Unduh Juz ${juz.juzNumber}`
                         }
                         aria-label={
-                          language === "en"
-                            ? `Download Juz ${juz.juzNumber}`
-                            : `Unduh Juz ${juz.juzNumber}`
+                          offlineStatus?.isFullyCached
+                            ? language === "en"
+                              ? `Read Juz ${juz.juzNumber} offline`
+                              : `Baca Juz ${juz.juzNumber} offline`
+                            : language === "en"
+                              ? `Download Juz ${juz.juzNumber}`
+                              : `Unduh Juz ${juz.juzNumber}`
                         }
                       >
                         {isThisJuzDownloading ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
                         ) : offlineStatus?.isFullyCached ? (
-                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <BookOpen className="w-3.5 h-3.5" />
                         ) : (
                           <CloudDownload className="w-3.5 h-3.5" />
                         )}
+                        <span className="hidden sm:inline">
+                          {offlineStatus?.isFullyCached
+                            ? language === "en"
+                              ? "Read"
+                              : "Baca"
+                            : language === "en"
+                              ? "Save"
+                              : "Unduh"}
+                        </span>
                       </button>
                     </div>
                     {isThisJuzDownloading && listDownloadProgress && (
-                      <span className="text-[9px] font-bold text-info">
+                      <span className="text-[9px] font-bold text-[#0EA5E9]">
                         {listDownloadProgress.current}/
                         {listDownloadProgress.total}
                       </span>
@@ -1078,6 +1275,9 @@ export const QuranSpace: React.FC = () => {
               downloadProgress={downloadProgress}
               juzOfflineStatus={juzOfflineStatus}
               onDownloadJuz={handleDownloadJuz}
+              onReadJuz={() => {
+                if (selectedJuz) setPreviewPageNumber(selectedJuz.startPage);
+              }}
             />
           )}
 
@@ -1246,6 +1446,8 @@ export const QuranSpace: React.FC = () => {
           isOpen={true}
           onClose={() => setPreviewPageNumber(null)}
           onNavigatePage={(p) => setPreviewPageNumber(p)}
+          isDue={isPreviewPageDue}
+          onRatePage={handleInlineReview}
           onOpenFeedback={(p) => {
             const pageItem = quranPages.find((item) => item.pageNumber === p);
             if (pageItem) {
@@ -1299,6 +1501,15 @@ export const QuranSpace: React.FC = () => {
         }}
         justReviewedPage={justReviewedPage}
       />
+
+      {/* Printable Juz sheet: 4 rows x 5 pages, with hand-marking circles */}
+      {printJuzNumber !== null && (
+        <QuranJuzPrintSheet
+          juzNumber={printJuzNumber}
+          language={language}
+          onClose={() => setPrintJuzNumber(null)}
+        />
+      )}
 
       {/* Quran Page Issue & Feedback Modal */}
       <QuranPageFeedbackModal
@@ -1391,96 +1602,259 @@ export const QuranSpace: React.FC = () => {
 
       {/* Offline Download Manager Modal */}
       {isDownloadModalOpen && (
-        <div className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in">
-          <div className="neumorph-card p-6 max-w-md w-full space-y-4 animate-in zoom-in-95 bg-white dark:bg-slate-900">
-            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
-              <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                <CloudDownload className="w-5 h-5 text-[#0EA5E9]" />
-                <span>
-                  {language === "en"
-                    ? "Offline Download Manager"
-                    : "Kelola Unduhan Offline"}
-                </span>
-              </h3>
+        <div
+          className="fixed inset-0 z-[120] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/60 backdrop-blur-xs animate-in fade-in"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="offline-download-title"
+          onClick={() => setIsDownloadModalOpen(false)}
+        >
+          <div
+            className="neumorph-card w-full sm:max-w-lg max-h-[92vh] sm:max-h-[86vh] flex flex-col overflow-hidden rounded-t-3xl sm:rounded-3xl bg-white dark:bg-slate-900 animate-in slide-in-from-bottom sm:zoom-in-95"
+            onClick={(event) => event.stopPropagation()}
+          >
+            {/* Header */}
+            <div className="flex items-start justify-between gap-3 px-5 pt-5 pb-3 border-b border-slate-100 dark:border-slate-800">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-10 h-10 rounded-2xl bg-sky-50 dark:bg-sky-950/40 text-[#0EA5E9] flex items-center justify-center shrink-0">
+                  <CloudDownload className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <h3
+                    id="offline-download-title"
+                    className="text-base font-black text-[#18234A] dark:text-[#F8FAFC] truncate"
+                  >
+                    {language === "en"
+                      ? "Offline Download Manager"
+                      : "Kelola Unduhan Offline"}
+                  </h3>
+                  <p className="text-[11px] font-semibold text-[#5E6D88] dark:text-[#94A3B8]">
+                    {fullyCachedJuzCount}/30{" "}
+                    {language === "en"
+                      ? "Juz already available offline"
+                      : "Juz sudah tersedia offline"}
+                  </p>
+                </div>
+              </div>
               <button
-                disabled={isDownloadingAll}
+                type="button"
                 onClick={() => setIsDownloadModalOpen(false)}
-                className="btn btn-sm btn-circle btn-ghost text-slate-400"
+                className="w-8 h-8 rounded-full clay-inset flex items-center justify-center text-slate-500 dark:text-slate-400 text-sm font-bold shrink-0 cursor-pointer"
                 aria-label={language === "en" ? "Close" : "Tutup"}
               >
                 ✕
               </button>
             </div>
 
-            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-              {language === "en"
-                ? "Download all 30 Juz for offline use, or open any specific Juz to download individually."
-                : "Unduh seluruh 30 Juz sekaligus untuk akses offline, atau buka Juz spesifik untuk mengunduh per Juz."}
-            </p>
+            <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+              <p className="text-xs text-[#5E6D88] dark:text-[#94A3B8] leading-relaxed">
+                {language === "en"
+                  ? "Download the whole mushaf once, then read without an internet connection. You can also save a single Juz below."
+                  : "Unduh seluruh mushaf sekali, lalu baca tanpa koneksi internet. Kamu juga bisa menyimpan satu Juz saja di daftar bawah."}
+              </p>
 
-            <div className="space-y-2 pt-2">
-              <button
-                type="button"
-                disabled={isDownloadingAll}
-                onClick={handleDownloadAllJuz}
-                className="btn btn-info btn-block rounded-2xl text-xs"
-              >
-                {isDownloadingAll ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin text-white" />
-                    <span>
-                      {language === "en"
-                        ? `Downloading All (${downloadAllProgress?.current}/30)...`
-                        : `Mengunduh Semua (${downloadAllProgress?.current}/30)...`}
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <CloudDownload className="w-4 h-4" />
-                    <span>
-                      {language === "en"
-                        ? "Download All 30 Juz"
-                        : "Unduh Semua 30 Juz"}
-                    </span>
-                  </>
-                )}
-              </button>
+              <div className="flex items-start gap-2 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200/70 dark:border-amber-800/50 px-3 py-2.5">
+                <Printer className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                <p className="text-[10.5px] font-semibold text-amber-700 dark:text-amber-300 leading-relaxed">
+                  {language === "en"
+                    ? "Need a printed file? Tap the printer icon on a Juz row to open a 4×5 page sheet with Not yet / Fluent / Mastered circles, then choose Save as PDF."
+                    : "Butuh file untuk dicetak? Ketuk ikon printer pada baris Juz untuk membuka lembar 4 baris × 5 halaman dengan bulatan Belum / Lancar / Mutqin, lalu pilih Simpan sebagai PDF."}
+                </p>
+              </div>
 
-              {isDownloadingAll && downloadAllProgress && (
-                <div className="space-y-1.5 px-1">
-                  <progress
-                    className="progress progress-info w-full"
-                    value={downloadAllProgress.current}
-                    max={downloadAllProgress.total}
-                  />
-                  <p className="text-[10px] text-center font-semibold text-base-content/60">
-                    {Math.round(
-                      (downloadAllProgress.current /
-                        downloadAllProgress.total) *
-                        100,
+              {/* Download all */}
+              <div className="rounded-2xl clay-inset p-3.5 space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-xs font-black text-[#18234A] dark:text-[#F8FAFC]">
+                      {language === "en" ? "All 30 Juz" : "Semua 30 Juz"}
+                    </p>
+                    <p className="text-[10.5px] text-[#5E6D88] dark:text-[#94A3B8]">
+                      {language === "en"
+                        ? "604 mushaf pages, available offline"
+                        : "604 halaman mushaf, tersedia offline"}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isDownloadingAll || downloadingJuzNumber !== null}
+                    onClick={handleDownloadAllJuz}
+                    className="flex items-center justify-center gap-1.5 px-3 sm:px-4 h-10 rounded-xl clay-btn-primary text-white text-[11px] sm:text-xs font-bold shrink-0 cursor-pointer disabled:opacity-70 disabled:cursor-wait"
+                  >
+                    {isDownloadingAll ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span className="whitespace-nowrap">
+                          {downloadAllProgress?.current || 0}/30
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <CloudDownload className="w-4 h-4" />
+                        <span className="whitespace-nowrap">
+                          {language === "en" ? "Download All" : "Unduh Semua"}
+                        </span>
+                      </>
                     )}
-                    % • Juz {downloadAllProgress.current}/
-                    {downloadAllProgress.total}
-                  </p>
+                  </button>
+                </div>
+
+                {isDownloadingAll && downloadAllProgress && (
+                  <div className="space-y-1.5">
+                    <div className="h-2 w-full rounded-full bg-slate-200/80 dark:bg-slate-700/80 overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-[#38BDF8] to-[#0284C7] transition-all duration-300"
+                        style={{
+                          width: `${Math.round(
+                            (downloadAllProgress.current /
+                              downloadAllProgress.total) *
+                              100,
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                    <p className="text-[10px] text-center font-bold text-[#5E6D88] dark:text-[#94A3B8]">
+                      {Math.round(
+                        (downloadAllProgress.current /
+                          downloadAllProgress.total) *
+                          100,
+                      )}
+                      % • Juz {downloadAllProgress.current}/
+                      {downloadAllProgress.total}
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              {downloadNotice && (
+                <div
+                  role="status"
+                  className={`rounded-xl px-3 py-2 text-[11px] font-semibold border ${
+                    downloadNotice.ok
+                      ? "bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200/70 dark:border-emerald-800/60 text-emerald-700 dark:text-emerald-300"
+                      : "bg-amber-50 dark:bg-amber-950/40 border-amber-200/70 dark:border-amber-800/60 text-amber-700 dark:text-amber-300"
+                  }`}
+                >
+                  {downloadNotice.text}
                 </div>
               )}
 
-              <button
-                type="button"
-                onClick={() => {
-                  setIsDownloadModalOpen(false);
-                  alert(
-                    language === "en"
-                      ? "Click on any Juz card in the list below to download or view offline status for that specific Juz."
-                      : "Klik pada kartu Juz manapun di daftar utama untuk mengunduh atau melihat status offline Juz tersebut.",
-                  );
-                }}
-                className="btn btn-ghost btn-block rounded-2xl text-xs"
-              >
-                {language === "en"
-                  ? "Select Specific Juz from List"
-                  : "Pilih Juz Tertentu dari Daftar"}
-              </button>
+              {/* Per-Juz */}
+              <div>
+                <div className="flex items-center justify-between mb-2 px-0.5">
+                  <p className="text-[10px] font-black uppercase tracking-wider text-[#8E9BAE] dark:text-slate-500">
+                    {language === "en" ? "Save one Juz" : "Simpan per Juz"}
+                  </p>
+                  <p className="text-[10px] font-bold text-[#8E9BAE] dark:text-slate-500">
+                    {fullyCachedJuzCount}/30
+                  </p>
+                </div>
+                <div className="space-y-1.5">
+                  {JUZ_LIST.map((juz) => {
+                    const status = juzOfflineStatuses[juz.juzNumber];
+                    const isThisJuzDownloading =
+                      downloadingJuzNumber === juz.juzNumber;
+                    const isCached = Boolean(status?.isFullyCached);
+
+                    return (
+                      <div
+                        key={juz.juzNumber}
+                        className="flex items-center gap-2.5 rounded-xl px-3 py-2 bg-white/70 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-700/60"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs font-extrabold text-[#18234A] dark:text-[#F8FAFC]">
+                            Juz {juz.juzNumber}
+                          </p>
+                          <p className="text-[10px] text-[#8E9BAE] dark:text-slate-500 truncate">
+                            {juz.surahSpan}
+                          </p>
+                        </div>
+                        <span
+                          className={`text-[9.5px] font-bold shrink-0 ${
+                            isCached
+                              ? "text-emerald-600 dark:text-emerald-400"
+                              : "text-[#8E9BAE] dark:text-slate-500"
+                          }`}
+                        >
+                          {isThisJuzDownloading && listDownloadProgress
+                            ? `${listDownloadProgress.current}/${listDownloadProgress.total}`
+                            : status
+                              ? `${status.cached}/${status.total}`
+                              : "…"}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsDownloadModalOpen(false);
+                            setPrintJuzNumber(juz.juzNumber);
+                          }}
+                          className="flex items-center justify-center h-8 w-8 rounded-lg shrink-0 bg-slate-100 text-slate-600 dark:bg-slate-700/60 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+                          title={
+                            language === "en"
+                              ? `Print Juz ${juz.juzNumber} sheet (20 pages per page)`
+                              : `Cetak lembar Juz ${juz.juzNumber} (20 halaman per lembar)`
+                          }
+                          aria-label={
+                            language === "en"
+                              ? `Print Juz ${juz.juzNumber} sheet`
+                              : `Cetak lembar Juz ${juz.juzNumber}`
+                          }
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={
+                            isDownloadingAll ||
+                            (downloadingJuzNumber !== null &&
+                              !isThisJuzDownloading)
+                          }
+                          onClick={() =>
+                            isCached
+                              ? openJuzForReading(juz.juzNumber)
+                              : handleDownloadJuzFromList(juz.juzNumber)
+                          }
+                          className={`flex items-center justify-center gap-1 h-8 px-2 sm:px-2.5 rounded-lg text-[10px] font-bold shrink-0 transition-colors cursor-pointer disabled:cursor-default ${
+                            isCached
+                              ? "bg-emerald-50 text-emerald-600 dark:bg-emerald-950/40 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-900/40"
+                              : "bg-sky-50 text-[#0EA5E9] dark:bg-sky-950/40 hover:bg-sky-100 dark:hover:bg-sky-900/40 disabled:opacity-50"
+                          }`}
+                          aria-label={
+                            isCached
+                              ? language === "en"
+                                ? `Read Juz ${juz.juzNumber} offline`
+                                : `Baca Juz ${juz.juzNumber} offline`
+                              : language === "en"
+                                ? `Download Juz ${juz.juzNumber}`
+                                : `Unduh Juz ${juz.juzNumber}`
+                          }
+                        >
+                          {isThisJuzDownloading ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : isCached ? (
+                            <BookOpen className="w-3.5 h-3.5" />
+                          ) : (
+                            <CloudDownload className="w-3.5 h-3.5" />
+                          )}
+                          <span className="hidden sm:inline">
+                            {isThisJuzDownloading
+                              ? language === "en"
+                                ? "Saving"
+                                : "Menyimpan"
+                              : isCached
+                                ? language === "en"
+                                  ? "Read"
+                                  : "Baca"
+                                : language === "en"
+                                  ? "Save"
+                                  : "Unduh"}
+                          </span>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
           </div>
         </div>

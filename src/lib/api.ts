@@ -502,6 +502,10 @@ export class ApiClient {
       issueTypes?: string[];
       problemAyahs?: string | string[];
       reviewerName?: string;
+      /** Idempotency key: replaying the same review never creates a duplicate log. */
+      clientMutationId?: string;
+      /** When the review actually happened (offline replay keeps the original time). */
+      reviewedAt?: string;
     },
   ): Promise<any> {
     const res = await this.post<any>(

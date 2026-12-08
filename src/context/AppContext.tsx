@@ -62,6 +62,19 @@ import { LegacyDataReconciliationModal } from '../components/personal/LegacyData
 import { classApiService } from '../services/classApiService';
 import { wsService } from '../services/websocketService';
 import { systemApiService } from '../services/systemApiService';
+import {
+  mergeBackendQuranPages,
+  isRetryableSyncError,
+} from '../services/quranSyncService';
+import {
+  createMutationId,
+  enqueueOfflineMutation,
+  getOfflineMutations,
+  removeOfflineMutation,
+  OfflineMutation,
+} from '../lib/offlineStorage';
+
+export type QuranSyncStatus = 'synced' | 'syncing' | 'pending' | 'error';
 
 
 function isValidUUID(val: string | null | undefined): boolean {
@@ -184,6 +197,12 @@ interface AppContextType {
   addQuranPageFeedback: (pageNumber: number, feedback: { notes?: string; issueTypes?: ('kelancaran' | 'tajwid' | 'makharijul' | 'konsentrasi')[]; problemAyahs?: string; }) => void;
   addQuranPageIssue: (pageNumber: number, issue: Omit<import('../types').PageIssue, 'id' | 'createdAt' | 'isResolved'>) => void;
   resolveQuranPageIssue: (pageNumber: number, issueId: string) => void;
+
+  // Quran cross-device sync & offline replay
+  quranSyncStatus: QuranSyncStatus;
+  pendingQuranSyncCount: number;
+  syncQuranNow: () => Promise<void>;
+  refreshQuranFromBackend: (force?: boolean) => Promise<void>;
   
   activateItem: (itemId: string) => void;
   deactivateItem: (itemId: string) => void;
@@ -1118,6 +1137,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [attendanceExceptions, setAttendanceExceptions] = useState<Record<string, 'izin' | 'sakit'>>(() => loadUserData(userProfile.id).attendanceExceptions);
   const [isBooksLoading, setIsBooksLoading] = useState<boolean>(false);
   const [booksError, setBooksError] = useState<string | null>(null);
+  const [quranSyncStatus, setQuranSyncStatus] = useState<QuranSyncStatus>('synced');
+  const [pendingQuranSyncCount, setPendingQuranSyncCount] = useState<number>(0);
   const [reconciliationComparison, setReconciliationComparison] = useState<ReconciliationComparison | null>(null);
   const [isReconciliationModalOpen, setIsReconciliationModalOpen] = useState<boolean>(false);
 
@@ -1143,6 +1164,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const lastClassesRefreshTimeRef = useRef<number>(0);
   const inFlightLibraryRefreshRef = useRef<Promise<void> | null>(null);
   const lastLibraryRefreshTimeRef = useRef<number>(0);
+  const inFlightQuranRefreshRef = useRef<Promise<void> | null>(null);
+  const lastQuranRefreshTimeRef = useRef<number>(0);
+  const inFlightQuranFlushRef = useRef<Promise<{ synced: number; failed: number }> | null>(null);
 
   const refreshBooksFromBackend = useCallback(async (force = false) => {
     const currentUid = loadedUserIdRef.current;
@@ -1318,6 +1342,136 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     inFlightBooksRefreshRef.current = runSync();
     return inFlightBooksRefreshRef.current;
   }, []);
+
+  // Fetch the authoritative Quran progress from PostgreSQL. This is what keeps
+  // a laptop and a phone on the same account from drifting apart.
+  const refreshQuranFromBackend = useCallback(async (force = false) => {
+    const currentUid = loadedUserIdRef.current;
+    if (!currentUid || currentUid === 'guest') return;
+
+    if (inFlightQuranRefreshRef.current) {
+      return inFlightQuranRefreshRef.current;
+    }
+
+    const now = Date.now();
+    if (!force && now - lastQuranRefreshTimeRef.current < 15000) return;
+
+    const runSync = async () => {
+      try {
+        const backendPages = await api.getQuranPages();
+        if (loadedUserIdRef.current !== currentUid) return;
+        if (!Array.isArray(backendPages) || backendPages.length === 0) return;
+
+        setQuranPages(prev => {
+          const merged = mergeBackendQuranPages(prev, backendPages);
+          if (merged === prev) return prev;
+          try {
+            localStorage.setItem(getUserKey(currentUid, 'quran_pages'), JSON.stringify(merged));
+          } catch (e) {}
+          return merged;
+        });
+      } catch (err) {
+        console.warn('[Sync] Failed to refresh Quran pages from backend:', err);
+      } finally {
+        lastQuranRefreshTimeRef.current = Date.now();
+        inFlightQuranRefreshRef.current = null;
+      }
+    };
+
+    inFlightQuranRefreshRef.current = runSync();
+    return inFlightQuranRefreshRef.current;
+  }, []);
+
+  const queueQuranMutation = useCallback((mutation: OfflineMutation) => {
+    enqueueOfflineMutation(mutation);
+    // A late failure from a previous account must not change the badge of the
+    // account that is currently signed in.
+    if (loadedUserIdRef.current !== mutation.userId) return;
+    const remaining = getOfflineMutations(mutation.userId).length;
+    setPendingQuranSyncCount(remaining);
+    setQuranSyncStatus(remaining > 0 ? 'pending' : 'synced');
+  }, []);
+
+  // Replay mutations that never reached the server, oldest first. The server
+  // deduplicates reviews by `clientMutationId`, so a retry is safe.
+  const flushOfflineQuranMutations = useCallback(async () => {
+    const currentUid = loadedUserIdRef.current;
+    if (!currentUid || currentUid === 'guest') {
+      return { synced: 0, failed: 0 };
+    }
+    if (inFlightQuranFlushRef.current) {
+      return inFlightQuranFlushRef.current;
+    }
+
+    if (getOfflineMutations(currentUid).length === 0) {
+      setPendingQuranSyncCount(0);
+      setQuranSyncStatus('synced');
+      return { synced: 0, failed: 0 };
+    }
+
+    const runFlush = async (): Promise<{ synced: number; failed: number }> => {
+      setQuranSyncStatus('syncing');
+      let synced = 0;
+      let failed = 0;
+
+      try {
+        for (const mutation of getOfflineMutations(currentUid)) {
+          if (loadedUserIdRef.current !== currentUid) break;
+          try {
+            if (mutation.kind === 'quran_review') {
+              await api.reviewQuranPage(mutation.pageNumber, {
+                rating: mutation.rating || 2,
+                notes: mutation.feedback?.notes,
+                issueTypes: mutation.feedback?.issueTypes,
+                problemAyahs: mutation.feedback?.problemAyahs,
+                clientMutationId: mutation.id,
+                reviewedAt: mutation.occurredAt,
+              });
+            } else if (mutation.kind === 'quran_activate') {
+              await api.activateQuranPage(mutation.pageNumber);
+            } else {
+              await api.deactivateQuranPage(mutation.pageNumber);
+            }
+            removeOfflineMutation(mutation.id);
+            synced += 1;
+          } catch (err) {
+            if (isRetryableSyncError(err)) {
+              failed += 1;
+              break; // connection is still down: keep the whole remaining queue
+            }
+            console.warn('[Sync] Dropping Quran mutation rejected by server:', mutation, err);
+            removeOfflineMutation(mutation.id);
+          }
+        }
+      } catch (err) {
+        console.error('[Sync] Quran mutation flush failed unexpectedly:', err);
+        if (loadedUserIdRef.current === currentUid) {
+          setQuranSyncStatus('error');
+        }
+        return { synced, failed: failed + 1 };
+      }
+
+      const remaining = getOfflineMutations(currentUid).length;
+      if (loadedUserIdRef.current === currentUid) {
+        setPendingQuranSyncCount(remaining);
+        setQuranSyncStatus(remaining === 0 ? 'synced' : 'pending');
+      }
+      if (synced > 0) {
+        await refreshQuranFromBackend(true);
+      }
+      return { synced, failed };
+    };
+
+    inFlightQuranFlushRef.current = runFlush().finally(() => {
+      inFlightQuranFlushRef.current = null;
+    });
+    return inFlightQuranFlushRef.current;
+  }, [refreshQuranFromBackend]);
+
+  const syncQuranNow = useCallback(async () => {
+    await flushOfflineQuranMutations();
+    await refreshQuranFromBackend(true);
+  }, [flushOfflineQuranMutations, refreshQuranFromBackend]);
 
   const refreshClassesFromBackend = useCallback(async (force = false) => {
     const currentUid = loadedUserIdRef.current;
@@ -1515,49 +1669,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setBackendAuthStatus('authenticated');
     setBackendAuthError(null);
 
-    // 3. Fetch authoritative Quran pages from PostgreSQL backend
+    // 3. Replay offline mutations first, then fetch authoritative Quran pages.
+    // Sending the queue before the snapshot avoids re-fetching data that is
+    // still waiting on this device.
     try {
-      const backendPages = await api.getQuranPages();
-      if (Array.isArray(backendPages) && backendPages.length > 0 && loadedUserIdRef.current === targetId) {
-        setQuranPages(prev => {
-          const backendMap = new Map(backendPages.map(bp => [Number(bp.pageNumber), bp]));
-          const merged = prev.map(p => {
-            const bp = backendMap.get(Number(p.pageNumber));
-            if (!bp) return p;
-            return {
-              ...p,
-              pageNumber: Number(p.pageNumber),
-              isActive: Boolean(bp.isActive),
-              status: (bp.status === 'MASTERED_FOR_NOW' ? 'mastered_for_now' : (bp.isActive ? 'active' : 'inactive')) as ('active' | 'inactive' | 'mastered_for_now'),
-              activatedAt: bp.activatedAt ? new Date(bp.activatedAt).toISOString() : p.activatedAt,
-              mapanCelebrated: Boolean(bp.mapanCelebrated),
-              fsrsData: {
-                stability: Number(bp.stability) || 0,
-                difficulty: Number(bp.difficulty) || 10.0,
-                reps: Number(bp.reps) || 0,
-                lapses: Number(bp.lapses) || 0,
-                lastReview: bp.lastReview ? new Date(bp.lastReview).toISOString() : null,
-                nextReview: bp.nextReview ? new Date(bp.nextReview).toISOString() : null,
-                state: (bp.state ? bp.state.toLowerCase() : 'new') as FSRSState['state'],
-              },
-              reviewLogs: Array.isArray(bp.reviewLogs) ? bp.reviewLogs.map((rl: any) => ({
-                id: rl.id,
-                date: rl.date ? new Date(rl.date).toISOString() : new Date().toISOString(),
-                rating: rl.rating as 1 | 2 | 3,
-                previousInterval: rl.previousInterval,
-                newInterval: rl.newInterval,
-                wasDue: Boolean(rl.wasDue),
-                notes: rl.notes,
-                issueTypes: rl.issueTypes,
-                problemAyahs: rl.problemAyahs,
-              })) : (p.reviewLogs || []),
-            };
-          });
-          try {
-            localStorage.setItem(getUserKey(targetId, 'quran_pages'), JSON.stringify(merged));
-          } catch (e) {}
-          return merged;
-        });
+      const flushResult = await flushOfflineQuranMutations();
+      if (loadedUserIdRef.current === targetId) {
+        await refreshQuranFromBackend(true);
+        if (flushResult.failed > 0) {
+          console.warn('[Auth] Some offline Quran mutations are still pending');
+        }
       }
     } catch (quranErr) {
       console.warn('[Auth] Failed to load backend Quran pages:', quranErr);
@@ -2482,6 +2603,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     if (userProfile.id === 'guest' || !userProfile.backendId) return;
 
+    // Always replay pending mutations before reading the server snapshot, so a
+    // queued change cannot be overwritten by the stale server copy.
+    const syncQuran = () => {
+      flushOfflineQuranMutations().then(() => refreshQuranFromBackend());
+    };
+
     let lastFocusSync = 0;
     const handleFocus = () => {
       const now = Date.now();
@@ -2490,20 +2617,41 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       refreshClassesFromBackend();
       refreshBooksFromBackend();
       refreshLibraryFromBackend();
+      syncQuran();
     };
     window.addEventListener('focus', handleFocus);
+
+    // Replay the offline queue as soon as the device gets a connection again.
+    const handleOnline = () => {
+      syncQuran();
+    };
+    window.addEventListener('online', handleOnline);
 
     // Fallback polling relaxed from 10s to 90s
     const interval = setInterval(() => {
       refreshClassesFromBackend();
       refreshLibraryFromBackend();
+      syncQuran();
     }, 90000);
 
     return () => {
       window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('online', handleOnline);
       clearInterval(interval);
     };
-  }, [userProfile.backendId, refreshClassesFromBackend, refreshBooksFromBackend, refreshLibraryFromBackend]);
+  }, [userProfile.backendId, refreshClassesFromBackend, refreshBooksFromBackend, refreshLibraryFromBackend, flushOfflineQuranMutations, refreshQuranFromBackend]);
+
+  // Restore the pending-sync badge for this account on startup / account switch.
+  useEffect(() => {
+    if (userProfile.id === 'guest') {
+      setPendingQuranSyncCount(0);
+      setQuranSyncStatus('synced');
+      return;
+    }
+    const remaining = getOfflineMutations(userProfile.id).length;
+    setPendingQuranSyncCount(remaining);
+    setQuranSyncStatus(remaining > 0 ? 'pending' : 'synced');
+  }, [userProfile.id]);
 
   const markAttendanceException = (date: string, status: 'izin' | 'sakit' | null) => {
     setAttendanceExceptions(prev => {
@@ -2745,10 +2893,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return updated;
     });
 
-    // Persist to PostgreSQL backend if authenticated
+    // Persist to PostgreSQL backend if authenticated. A failed request is kept
+    // in the offline queue and replayed when the connection returns.
     if (currentUid && currentUid !== 'guest') {
+      const occurredAt = new Date().toISOString();
       api.activateQuranPage(targetNum).catch(err => {
         console.error('[Quran] Backend activation failed:', err);
+        if (!isRetryableSyncError(err)) return;
+        queueQuranMutation({
+          id: createMutationId('quran_activate'),
+          kind: 'quran_activate',
+          userId: currentUid,
+          pageNumber: targetNum,
+          occurredAt,
+        });
       });
     }
   };
@@ -2775,8 +2933,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     // Persist to PostgreSQL backend if authenticated
     if (currentUid && currentUid !== 'guest') {
+      const occurredAt = new Date().toISOString();
       api.deactivateQuranPage(targetNum).catch(err => {
         console.error('[Quran] Backend deactivation failed:', err);
+        if (!isRetryableSyncError(err)) return;
+        queueQuranMutation({
+          id: createMutationId('quran_deactivate'),
+          kind: 'quran_deactivate',
+          userId: currentUid,
+          pageNumber: targetNum,
+          occurredAt,
+        });
       });
     }
   };
@@ -2788,6 +2955,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   ): { newState: FSRSState; nextIntervalDays: number; isMasteredForNow: boolean; justBecameMastered: boolean } | null => {
     let result: { newState: FSRSState; nextIntervalDays: number; isMasteredForNow: boolean; justBecameMastered: boolean } | null = null;
     const currentUid = loadedUserIdRef.current;
+    const reviewedAt = new Date().toISOString();
+    const clientMutationId = createMutationId('quran_review');
 
     setQuranPages(prev => {
       const updated = prev.map(p => {
@@ -2797,7 +2966,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const wasAlreadyMastered = p.status === 'mastered_for_now' || !!p.mapanCelebrated || (p.fsrsData.stability >= 74.5 || Math.round((p.fsrsData.stability || 0) * 0.4025587) > 30);
         
         const previousInterval = Math.round((p.fsrsData.stability || 0) * 0.4025587);
-        const res = updateQuranFSRS(p.fsrsData, rating, new Date(), p.mapanSchedule);
+        const res = updateQuranFSRS(p.fsrsData, rating, new Date(reviewedAt), p.mapanSchedule);
         
         // Halaman HANYA dianggap "baru saja Mapan" jika sebelumnya belum pernah mapan, dan hasil review ini mencapai batas Mapan (>30 hari)
         const justBecameMastered = !wasAlreadyMastered && res.isMasteredForNow;
@@ -2806,8 +2975,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         
         const wasDue = isDue(p.fsrsData.nextReview, p.isActive, p.fsrsData.lastReview);
         const reviewLog: PageReviewLog = {
-          id: Math.random().toString(36).substring(7),
-          date: new Date().toISOString(),
+          // Same id as the idempotency key, replaced by the server id on success.
+          id: clientMutationId,
+          date: reviewedAt,
           rating,
           previousInterval,
           newInterval: res.nextIntervalDays,
@@ -2840,12 +3010,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notes: feedback?.notes,
         issueTypes: feedback?.issueTypes,
         problemAyahs: feedback?.problemAyahs,
+        clientMutationId,
       }).then(serverRes => {
+        if (serverRes?.ignored) {
+          // Another device reviewed this page later; adopt the newer server state.
+          refreshQuranFromBackend(true);
+          return;
+        }
         if (serverRes?.reviewLog?.id) {
           setQuranPages(prev => prev.map(p => {
             if (p.pageNumber !== pageNumber) return p;
             const logs = [...(p.reviewLogs || [])];
-            if (logs.length > 0 && logs[logs.length - 1].rating === rating) {
+            const logIndex = logs.findIndex(log => log.id === clientMutationId);
+            if (logIndex >= 0) {
+              logs[logIndex] = { ...logs[logIndex], id: serverRes.reviewLog.id };
+            } else if (logs.length > 0 && logs[logs.length - 1].rating === rating) {
               logs[logs.length - 1] = { ...logs[logs.length - 1], id: serverRes.reviewLog.id };
             }
             return { ...p, reviewLogs: logs };
@@ -2853,6 +3032,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }).catch(err => {
         console.error('[Quran] Backend review persistence failed:', err);
+        if (!isRetryableSyncError(err)) return;
+        queueQuranMutation({
+          id: clientMutationId,
+          kind: 'quran_review',
+          userId: currentUid,
+          pageNumber,
+          rating,
+          feedback,
+          occurredAt: reviewedAt,
+        });
       });
     }
 
@@ -5490,6 +5679,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       bypassQuranPageToMapan, resetQuranPageMapan,
       updateQuranMapanSchedule, setGlobalMapanSchedule,
       addQuranPageFeedback, addQuranPageIssue, resolveQuranPageIssue,
+      quranSyncStatus, pendingQuranSyncCount, syncQuranNow, refreshQuranFromBackend,
       
       books, chapters, items, pages, createPage, updatePage, deletePage, personalStats: bookStats, myClassesStats,
       currentStreak, totalActiveMaterials, totalMasteredMaterials,

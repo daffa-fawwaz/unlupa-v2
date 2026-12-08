@@ -12,7 +12,6 @@ import {
 import {
   getOfflinePageUrl,
   cachePageOffline,
-  logOfflineReview,
 } from "../../lib/offlineStorage";
 import { MushafPageViewerModal } from "./MushafPageViewerModal";
 import { QuranPageFeedbackModal } from "./QuranPageFeedbackModal";
@@ -458,8 +457,8 @@ export const QuranReviewModal: React.FC<Props> = ({
     );
     setReviewedCount((prev) => prev + 1);
 
-    // Also write to offline storage log
-    logOfflineReview("quran", currentItem.pageNumber, rating);
+    // Offline replay is owned by AppContext: it enqueues the mutation only when
+    // the server request actually fails and retries it when the device is online.
 
     const isNowMastered = updatedResult?.isMasteredForNow || false;
 

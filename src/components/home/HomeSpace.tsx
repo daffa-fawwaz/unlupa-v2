@@ -10,10 +10,17 @@ import { AccuracyRetentionDialWidget } from "./AccuracyRetentionDialWidget";
 import { QuranReviewModal } from "../quran/QuranReviewModal";
 import { MushafPageViewerModal } from "../quran/MushafPageViewerModal";
 import { PersonalReviewModal } from "../personal/PersonalReviewModal";
+import { isDue } from "../../lib/fsrs";
 
 export const HomeSpace: React.FC = () => {
-  const { quranPages, items, language, setActiveSpace, currentStreak } =
-    useApp();
+  const {
+    quranPages,
+    items,
+    language,
+    setActiveSpace,
+    currentStreak,
+    reviewQuranPage,
+  } = useApp();
 
   const [quranReviewConfig, setQuranReviewConfig] = useState<{
     isOpen: boolean;
@@ -26,6 +33,17 @@ export const HomeSpace: React.FC = () => {
   const [previewPageNumber, setPreviewPageNumber] = useState<number | null>(
     null,
   );
+  const previewPageItem =
+    previewPageNumber !== null
+      ? quranPages.find((page) => page.pageNumber === previewPageNumber)
+      : undefined;
+  const isPreviewPageDue = previewPageItem
+    ? isDue(
+        previewPageItem.fsrsData.nextReview,
+        previewPageItem.isActive,
+        previewPageItem.fsrsData.lastReview,
+      )
+    : false;
 
   useSwipeGesture(null, {
     disabled:
@@ -100,6 +118,8 @@ export const HomeSpace: React.FC = () => {
         onClose={() => setPreviewPageNumber(null)}
         pageNumber={previewPageNumber || 1}
         onNavigatePage={(p) => setPreviewPageNumber(p)}
+        isDue={isPreviewPageDue}
+        onRatePage={reviewQuranPage}
       />
 
       <PersonalReviewModal

@@ -47,6 +47,7 @@ interface Props {
     isFullyCached: boolean;
   } | null;
   onDownloadJuz?: () => void;
+  onReadJuz?: () => void;
 }
 
 interface PageSlotData {
@@ -94,6 +95,7 @@ export const QuranJuzSpectrumMap: React.FC<Props> = ({
   downloadProgress,
   juzOfflineStatus,
   onDownloadJuz,
+  onReadJuz,
 }) => {
   // View mode state: 'micro8' (8 pages/row = 3 rows), 'compact4' (4 pages/row compact), 'expanded4' (4 pages/row full), 'spread2' (2 pages/row = 1 spread), 'hidden'
   const [viewMode, setViewMode] = useState<SpectrumViewMode>(() => {
@@ -631,29 +633,42 @@ export const QuranJuzSpectrumMap: React.FC<Props> = ({
 
         <div className="flex items-center gap-1 ml-auto min-w-0">
           {/* Download current Juz for offline use. Opening it also selects the requested 4-page layout. */}
-          {onDownloadJuz && (
+          {juzOfflineStatus?.isFullyCached && onReadJuz ? (
             <button
               type="button"
-              disabled={isDownloadingJuz || juzOfflineStatus?.isFullyCached}
+              onClick={onReadJuz}
+              className="flex items-center justify-center gap-1 h-7 rounded-lg px-2 text-[10px] font-bold transition-colors cursor-pointer bg-emerald-50 text-emerald-600 dark:bg-emerald-950/40 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-900/40"
+              title={
+                language === "en"
+                  ? "Read this Juz offline"
+                  : "Baca Juz ini secara offline"
+              }
+              aria-label={
+                language === "en"
+                  ? `Read Juz ${juzNumber} offline`
+                  : `Baca Juz ${juzNumber} offline`
+              }
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline text-[10px] font-black">
+                {language === "en" ? "Read" : "Baca"}
+              </span>
+            </button>
+          ) : onDownloadJuz ? (
+            <button
+              type="button"
+              disabled={isDownloadingJuz}
               onClick={() => {
                 if (viewMode === "hidden" || viewMode === "micro8") {
                   handleSetViewMode("compact4");
                 }
                 onDownloadJuz();
               }}
-              className={`btn btn-xs h-7 min-h-7 rounded-xl border-0 px-2 shadow-2xs ${
-                juzOfflineStatus?.isFullyCached
-                  ? "bg-success/15 text-success"
-                  : "bg-info/15 text-info hover:bg-info/25"
-              }`}
+              className="flex items-center justify-center gap-1 h-7 rounded-lg px-2 text-[10px] font-bold transition-colors cursor-pointer disabled:opacity-70 bg-sky-50 text-[#0EA5E9] dark:bg-sky-950/40 hover:bg-sky-100 dark:hover:bg-sky-900/40"
               title={
-                juzOfflineStatus?.isFullyCached
-                  ? language === "en"
-                    ? "This Juz is available offline"
-                    : "Juz ini sudah tersedia offline"
-                  : language === "en"
-                    ? "Download this Juz for offline use"
-                    : "Unduh Juz ini untuk digunakan secara offline"
+                language === "en"
+                  ? "Download this Juz for offline use"
+                  : "Unduh Juz ini untuk digunakan secara offline"
               }
               aria-label={
                 language === "en"
@@ -663,24 +678,18 @@ export const QuranJuzSpectrumMap: React.FC<Props> = ({
             >
               {isDownloadingJuz ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : juzOfflineStatus?.isFullyCached ? (
-                <CheckCircle2 className="w-3.5 h-3.5" />
               ) : (
                 <CloudDownload className="w-3.5 h-3.5" />
               )}
               <span className="hidden sm:inline text-[10px] font-black">
                 {isDownloadingJuz
                   ? `${downloadProgress?.current || 0}/${downloadProgress?.total || totalPages}`
-                  : juzOfflineStatus?.isFullyCached
-                    ? language === "en"
-                      ? "Offline"
-                      : "Tersimpan"
-                    : language === "en"
-                      ? "Download"
-                      : "Unduh"}
+                  : language === "en"
+                    ? "Download"
+                    : "Unduh"}
               </span>
             </button>
-          )}
+          ) : null}
 
           {/* Right: Multi-Density Switcher Capsule (8 Hlm / 3 Baris · 4 Hlm Padat · 4 Hlm Besar · 2 Hlm Fokus · Tutup) */}
           <div className="flex items-center gap-0.5 sm:gap-1 p-0.5 clay-inset rounded-xl shrink-0 overflow-x-auto">

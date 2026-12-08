@@ -189,6 +189,108 @@ async function runRegression() {
     const reactivateSuccess = reactivateRes.status === 200 && reactivateData.data?.isActive === true && reactivateData.data?.reps === 1;
     record('C3. Reaktivasi Mempertahankan Progres', reactivateSuccess, `isActive: ${reactivateData.data?.isActive}, reps: ${reactivateData.data?.reps}`);
 
+    // --------------------------------------------------------------------------
+    // Skenario D — Dua Perangkat pada Akun yang Sama
+    // --------------------------------------------------------------------------
+    console.log('\n--- SKENARIO D: Sinkronisasi Dua Perangkat ---');
+
+    // 1. "Perangkat B" login tanpa mengeluarkan sesi Perangkat A
+    const deviceBLoginRes = await fetch(`${BASE_URL}/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: userAEmail, password }),
+    });
+    const deviceBLoginData = await deviceBLoginRes.json();
+    const tokenDeviceB = deviceBLoginData.data?.token;
+    record('D1. Login Perangkat Kedua (Sesi Paralel)', deviceBLoginRes.status === 200 && Boolean(tokenDeviceB), `HTTP ${deviceBLoginRes.status}, sesi Perangkat A tetap aktif`);
+
+    // 2. Perangkat A mengirim review baru (rating 3) dengan clientMutationId
+    const mutationId = `dev-test-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const deviceAReviewRes = await fetch(`${BASE_URL}/quran/pages/${targetPageNumber}/review`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${newTokenA}`,
+      },
+      body: JSON.stringify({
+        rating: 3,
+        notes: 'Review dari perangkat A',
+        clientMutationId: mutationId,
+      }),
+    });
+    const deviceAReviewData = await deviceAReviewRes.json();
+    const repsAfterDeviceA = Number(deviceAReviewData.data?.page?.reps);
+    record('D2. Perangkat A Menyimpan Review', deviceAReviewRes.status === 200 && repsAfterDeviceA === 2, `HTTP ${deviceAReviewRes.status}, reps: ${repsAfterDeviceA}, clientMutationId tersimpan`);
+
+    // 3. Perangkat B menarik snapshot server dan harus melihat review tersebut
+    const deviceBSnapshotRes = await fetch(`${BASE_URL}/quran/pages/${targetPageNumber}`, {
+      headers: { 'Authorization': `Bearer ${tokenDeviceB}` },
+    });
+    const deviceBSnapshotData = await deviceBSnapshotRes.json();
+    const deviceBSeesReview =
+      deviceBSnapshotData.data?.reps === repsAfterDeviceA &&
+      (deviceBSnapshotData.data?.reviewLogs || []).some((log: any) => log.clientMutationId === mutationId || log.notes === 'Review dari perangkat A');
+    record('D3. Perangkat B Melihat Progres Perangkat A', Boolean(deviceBSeesReview), `reps Perangkat B: ${deviceBSnapshotData.data?.reps}, log cocok: ${Boolean(deviceBSeesReview)}`);
+
+    // 4. Replay mutasi yang sama (simulasi retry jaringan) tidak boleh dobel
+    const replayRes = await fetch(`${BASE_URL}/quran/pages/${targetPageNumber}/review`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${tokenDeviceB}`,
+      },
+      body: JSON.stringify({
+        rating: 3,
+        notes: 'Review dari perangkat A',
+        clientMutationId: mutationId,
+      }),
+    });
+    const replayData = await replayRes.json();
+    const replayLogCount = await prisma.quranPageReviewLog.count({
+      where: { clientMutationId: mutationId },
+    });
+    const replayIsIdempotent =
+      replayRes.status === 200 &&
+      replayData.data?.duplicate === true &&
+      Number(replayData.data?.page?.reps) === repsAfterDeviceA &&
+      replayLogCount === 1;
+    record('D4. Replay Mutasi Bersifat Idempoten', replayIsIdempotent, `duplicate: ${replayData.data?.duplicate}, reps: ${replayData.data?.page?.reps}, log rows: ${replayLogCount}`);
+
+    // 5. Review offline yang lebih lama dari review server harus diabaikan (LWW)
+    const staleRes = await fetch(`${BASE_URL}/quran/pages/${targetPageNumber}/review`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${tokenDeviceB}`,
+      },
+      body: JSON.stringify({
+        rating: 1,
+        notes: 'Review offline kemarin',
+        clientMutationId: `${mutationId}-stale`,
+        reviewedAt: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
+      }),
+    });
+    const staleData = await staleRes.json();
+    const staleIgnored =
+      staleRes.status === 200 &&
+      staleData.data?.ignored === true &&
+      Number(staleData.data?.page?.reps) === repsAfterDeviceA;
+    record('D5. Review Offline Usang Tidak Menimpa Data Lebih Baru', Boolean(staleIgnored), `ignored: ${staleData.data?.ignored}, reps tetap: ${staleData.data?.page?.reps}`);
+
+    // 6. Setelah review usang diabaikan, review baru tetap bisa masuk
+    const afterStaleRes = await fetch(`${BASE_URL}/quran/pages/${targetPageNumber}/review`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${tokenDeviceB}`,
+      },
+      body: JSON.stringify({ rating: 3, notes: 'Review baru setelah replay usang' }),
+    });
+    const afterStaleData = await afterStaleRes.json();
+    const afterStaleAccepted =
+      afterStaleRes.status === 200 && Number(afterStaleData.data?.page?.reps) === repsAfterDeviceA + 1;
+    record('D6. Review Baru Tetap Diterima', Boolean(afterStaleAccepted), `reps: ${afterStaleData.data?.page?.reps}`);
+
   } finally {
     // --------------------------------------------------------------------------
     // Cleanup Akun Uji

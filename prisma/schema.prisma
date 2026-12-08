@@ -298,6 +298,7 @@ model QuranPageReviewLog {
   issueTypes       String[]             @default([]) // 'kelancaran', 'tajwid', 'makharijul', 'konsentrasi'
   problemAyahs     String?
   reviewerName     String?
+  clientMutationId String?              @unique // idempotency key for offline replay
 
   @@index([userQuranPageId])
   @@map("quran_page_review_logs")

@@ -24,6 +24,8 @@ const reviewSchema = z.object({
   issueTypes: z.array(z.string().trim()).optional(),
   problemAyahs: z.union([z.string().trim().max(500), z.array(z.string()).transform(arr => arr.join(', '))]).optional(),
   reviewerName: z.string().trim().max(100).optional(),
+  clientMutationId: z.string().trim().min(8).max(128).optional(),
+  reviewedAt: z.string().datetime().optional(),
 });
 
 /**

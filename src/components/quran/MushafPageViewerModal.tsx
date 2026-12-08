@@ -20,6 +20,8 @@ import {
   Mic,
   Square,
   Volume2,
+  Eye,
+  EyeOff,
 } from "lucide-react";
 import {
   getSurahForPage,
@@ -46,6 +48,10 @@ interface Props {
   onOpenFeedback?: (pageNumber: number) => void;
   minimal?: boolean;
   hideAudioDock?: boolean;
+  /** True when this page is due for murajaah: the page opens blurred until tapped. */
+  isDue?: boolean;
+  /** Quick rating shown below the page while it is due. */
+  onRatePage?: (pageNumber: number, rating: 1 | 2 | 3) => void;
 }
 
 export const MushafPageViewerModal: React.FC<Props> = ({
@@ -56,6 +62,8 @@ export const MushafPageViewerModal: React.FC<Props> = ({
   onOpenFeedback,
   minimal = false,
   hideAudioDock = false,
+  isDue = false,
+  onRatePage,
 }) => {
   const [zoomLevel, setZoomLevel] = useState<number>(1);
   const [imageLoading, setImageLoading] = useState<boolean>(true);
@@ -63,6 +71,14 @@ export const MushafPageViewerModal: React.FC<Props> = ({
   const [localImageUrl, setLocalImageUrl] = useState<string | null>(null);
   const [isCached, setIsCached] = useState<boolean>(false);
   const [isCaching, setIsCaching] = useState<boolean>(false);
+  const [isRevealed, setIsRevealed] = useState<boolean>(false);
+
+  // Due pages open blurred; tapping reveals them and tapping again hides them.
+  useEffect(() => {
+    setIsRevealed(false);
+  }, [pageNumber, isDue]);
+
+  const isBlurred = isDue && !isRevealed;
 
   // Fitur Coret-coretan / Canvas Markup
   const [isDrawingActive, setIsDrawingActive] = useState<boolean>(false);
@@ -153,19 +169,19 @@ export const MushafPageViewerModal: React.FC<Props> = ({
       if (e.key === "Escape") {
         onClose();
       } else if (
-        (e.key === "ArrowRight" || (e.key === "ArrowLeft" && e.altKey)) &&
+        (e.key === "ArrowLeft" || (e.key === "ArrowRight" && e.altKey)) &&
         onNavigatePage &&
         pageNumber < 604
       ) {
-        // ArrowRight / Alt+ArrowLeft: Halaman Selanjutnya
+        // Mushaf is read right-to-left: ArrowLeft advances to the next page
         soundEffects.playCardFlip("forward");
         onNavigatePage(pageNumber + 1);
       } else if (
-        (e.key === "ArrowLeft" || (e.key === "ArrowRight" && e.altKey)) &&
+        (e.key === "ArrowRight" || (e.key === "ArrowLeft" && e.altKey)) &&
         onNavigatePage &&
         pageNumber > 1
       ) {
-        // ArrowLeft / Alt+ArrowRight: Halaman Sebelumnya
+        // ArrowRight goes back to the previous page
         soundEffects.playCardFlip("backward");
         onNavigatePage(pageNumber - 1);
       }
@@ -267,13 +283,13 @@ export const MushafPageViewerModal: React.FC<Props> = ({
             {onNavigatePage && (
               <div className="flex items-center neumorph-card rounded-xl p-0.5 shadow-xs shrink-0">
                 <button
-                  disabled={pageNumber <= 1}
+                  disabled={pageNumber >= 604}
                   onClick={() => {
-                    soundEffects.playCardFlip("backward");
-                    onNavigatePage(pageNumber - 1);
+                    soundEffects.playCardFlip("forward");
+                    onNavigatePage(pageNumber + 1);
                   }}
                   className="p-1 rounded-lg hover:bg-[#FF6F3D]/10 text-[#FF6F3D] disabled:opacity-30 transition-colors cursor-pointer"
-                  title="Halaman Sebelumnya"
+                  title="Halaman Selanjutnya"
                 >
                   <ChevronLeft className="w-3.5 h-3.5" />
                 </button>
@@ -284,13 +300,13 @@ export const MushafPageViewerModal: React.FC<Props> = ({
                   </span>
                 </span>
                 <button
-                  disabled={pageNumber >= 604}
+                  disabled={pageNumber <= 1}
                   onClick={() => {
-                    soundEffects.playCardFlip("forward");
-                    onNavigatePage(pageNumber + 1);
+                    soundEffects.playCardFlip("backward");
+                    onNavigatePage(pageNumber - 1);
                   }}
                   className="p-1 rounded-lg hover:bg-[#FF6F3D]/10 text-[#FF6F3D] disabled:opacity-30 transition-colors cursor-pointer"
-                  title="Halaman Selanjutnya"
+                  title="Halaman Sebelumnya"
                 >
                   <ChevronRight className="w-3.5 h-3.5" />
                 </button>
@@ -436,7 +452,13 @@ export const MushafPageViewerModal: React.FC<Props> = ({
               style={{ transform: `scale(${zoomLevel})` }}
             >
               <div
-                className={`bg-[#FCFBF7] relative overflow-hidden ${isDrawingActive ? "p-0.5 sm:p-1" : "p-1 sm:p-1.5"} rounded-xl sm:rounded-2xl shadow-lg border border-slate-200/90 dark:border-slate-800 flex items-center justify-center h-full max-h-full max-w-full`}
+                onClick={() => {
+                  if (!isDue || isDrawingActive) return;
+                  setIsRevealed((prev) => !prev);
+                }}
+                className={`bg-[#FCFBF7] relative overflow-hidden ${isDrawingActive ? "p-0.5 sm:p-1" : "p-1 sm:p-1.5"} rounded-xl sm:rounded-2xl shadow-lg border border-slate-200/90 dark:border-slate-800 flex items-center justify-center h-full max-h-full max-w-full ${
+                  isDue && !isDrawingActive ? "cursor-pointer" : ""
+                }`}
               >
                 <img
                   src={localImageUrl || imageUrl}
@@ -453,7 +475,9 @@ export const MushafPageViewerModal: React.FC<Props> = ({
                     setImageLoading(false);
                     setImageError(true);
                   }}
-                  className="max-h-full max-w-full h-auto w-auto object-contain select-none rounded shadow-xs"
+                  className={`max-h-full max-w-full h-auto w-auto object-contain select-none rounded shadow-xs transition-all duration-200 ${
+                    isBlurred ? "blur-md scale-[1.02]" : ""
+                  }`}
                   loading="eager"
                 />
 
@@ -472,6 +496,45 @@ export const MushafPageViewerModal: React.FC<Props> = ({
                       : "left-0 w-7 sm:w-10 bg-gradient-to-r from-black/48 via-black/16 to-transparent border-l border-black/20"
                   }`}
                 />
+
+                {/* Due page: blurred until the reader taps to reveal it */}
+                {isBlurred && (
+                  <button
+                    type="button"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      setIsRevealed(true);
+                    }}
+                    className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-2 cursor-pointer bg-white/15 dark:bg-black/20"
+                    aria-label="Ketuk untuk membuka halaman yang jatuh tempo"
+                  >
+                    <span className="w-11 h-11 rounded-full bg-white/95 dark:bg-slate-800 shadow-lg flex items-center justify-center text-[#FF6F3D]">
+                      <Eye className="w-5 h-5" />
+                    </span>
+                    <span className="px-3 py-1 rounded-full bg-white/95 dark:bg-slate-800 text-[10.5px] font-black text-[#18234A] dark:text-white shadow">
+                      Jatuh tempo · Ketuk untuk membuka
+                    </span>
+                    <span className="text-[9.5px] font-semibold text-slate-600 dark:text-slate-300">
+                      Nilai hafalan setelah membaca
+                    </span>
+                  </button>
+                )}
+
+                {/* Revealed page: tap the page or this pill to blur it again */}
+                {isDue && isRevealed && !isDrawingActive && (
+                  <button
+                    type="button"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      setIsRevealed(false);
+                    }}
+                    className="absolute top-1.5 right-1.5 z-30 h-7 px-2 rounded-lg bg-white/95 dark:bg-slate-800 text-[9.5px] font-bold text-[#18234A] dark:text-white shadow flex items-center gap-1 cursor-pointer"
+                    aria-label="Sembunyikan halaman kembali"
+                  >
+                    <EyeOff className="w-3 h-3 text-[#FF6F3D]" />
+                    Sembunyikan
+                  </button>
+                )}
               </div>
             </div>
           ) : (
@@ -523,6 +586,47 @@ export const MushafPageViewerModal: React.FC<Props> = ({
             </div>
           )}
         </div>
+
+        {/* Due page quick rating: Belum / Lancar / Mutqin right under the mushaf */}
+        {isDue && onRatePage && (
+          <div className="bg-white/95 dark:bg-[#182236]/95 border-t border-black/[0.06] dark:border-white/[0.06] px-2.5 sm:px-4 py-1.5 shrink-0">
+            <div className="grid grid-cols-3 gap-1.5 sm:gap-2 max-w-md mx-auto">
+              <button
+                type="button"
+                onClick={() => {
+                  soundEffects.playSoftClick();
+                  onRatePage(pageNumber, 1);
+                }}
+                className="py-1.5 px-1 rounded-xl bg-gradient-to-b from-[#FB923C] via-[#F97316] to-[#EA580C] text-white font-black text-[10px] uppercase tracking-wider shadow-[0_3px_10px_rgba(249,115,22,0.35),inset_0_1px_2px_rgba(255,255,255,0.5)] hover:brightness-110 active:scale-95 transition-all cursor-pointer"
+                title="Belum lancar (ulang besok)"
+              >
+                Belum
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  soundEffects.playSoftClick();
+                  onRatePage(pageNumber, 2);
+                }}
+                className="py-1.5 px-1 rounded-xl bg-gradient-to-b from-[#38BDF8] via-[#0284C7] to-[#0369A1] text-white font-black text-[10px] uppercase tracking-wider shadow-[0_3px_10px_rgba(2,132,199,0.35),inset_0_1px_2px_rgba(255,255,255,0.5)] hover:brightness-110 active:scale-95 transition-all cursor-pointer"
+                title="Lancar"
+              >
+                Lancar
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  soundEffects.playSoftClick();
+                  onRatePage(pageNumber, 3);
+                }}
+                className="py-1.5 px-1 rounded-xl bg-gradient-to-b from-[#34D399] via-[#10B981] to-[#059669] text-white font-black text-[10px] uppercase tracking-wider shadow-[0_3px_10px_rgba(16,185,129,0.35),inset_0_1px_2px_rgba(255,255,255,0.5)] hover:brightness-110 active:scale-95 transition-all cursor-pointer"
+                title="Mutqin"
+              >
+                Mutqin
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Bottom Dock Bar: Coret-Coretan (Markup) Toolbar docked below Mushaf (Ultra-slim, only icons, no text labels, ample space for Selesai) */}
         {isDrawingActive && (

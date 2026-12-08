@@ -13,6 +13,10 @@ export interface ReviewQuranPageInput {
   issueTypes?: string[];
   problemAyahs?: string;
   reviewerName?: string;
+  /** Idempotency key supplied by the client for offline replay. */
+  clientMutationId?: string;
+  /** Original review time, so a delayed replay keeps its real schedule anchor. */
+  reviewedAt?: string;
 }
 
 export const quranService = {
@@ -209,9 +213,43 @@ export const quranService = {
       throw createError('Rating harus bernilai 1, 2, atau 3', 400, 'INVALID_RATING');
     }
 
-    const now = new Date();
+    // Use the client-supplied review time for delayed replays, but never trust a
+    // far-future timestamp.
+    const parsedReviewDate = input.reviewedAt
+      ? new Date(input.reviewedAt)
+      : new Date();
+    let now =
+      Number.isFinite(parsedReviewDate.getTime()) &&
+      parsedReviewDate.getTime() <= Date.now() + 5 * 60 * 1000
+        ? parsedReviewDate
+        : new Date();
 
     return await prisma.$transaction(async (tx) => {
+      // 0. Idempotency: a replayed mutation returns the already-stored result
+      if (input.clientMutationId) {
+        const existingLog = await tx.quranPageReviewLog.findUnique({
+          where: { clientMutationId: input.clientMutationId },
+        });
+        if (existingLog) {
+          const existingPage = await tx.userQuranPage.findUnique({
+            where: { id: existingLog.userQuranPageId },
+          });
+          if (!existingPage || existingPage.userId !== userId) {
+            throw createError(
+              'ID mutasi sudah digunakan oleh pengguna lain',
+              409,
+              'DUPLICATE_MUTATION_ID',
+            );
+          }
+          return {
+            page: existingPage,
+            reviewLog: existingLog,
+            fsrsResult: null,
+            duplicate: true,
+          };
+        }
+      }
+
       // 1. Get or create page record
       let page = await tx.userQuranPage.findUnique({
         where: {
@@ -235,6 +273,23 @@ export const quranService = {
             nextReview: now,
           },
         });
+      }
+
+      // Stale replay: another device already reviewed this page later. Keeping
+      // the newer server state prevents an old offline review from rewinding it.
+      // Only replayed reviews carry `reviewedAt`, so a live review is never
+      // rejected because of client clock skew.
+      if (
+        input.reviewedAt &&
+        page.lastReview &&
+        now.getTime() < page.lastReview.getTime()
+      ) {
+        return {
+          page,
+          reviewLog: null,
+          fsrsResult: null,
+          ignored: true,
+        };
       }
 
       // 2. Prepare FSRS State representation
@@ -288,6 +343,7 @@ export const quranService = {
           issueTypes: input.issueTypes || [],
           problemAyahs: input.problemAyahs?.trim() || null,
           reviewerName: input.reviewerName?.trim() || null,
+          clientMutationId: input.clientMutationId || null,
         },
       });
 

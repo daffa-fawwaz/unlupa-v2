@@ -1,11 +1,11 @@
 {
     "schema_version": 2,
-    "commit": "eac9154530b9ebb3df23f259e3d4085197aa41fd",
-    "indexed_at": "2026-11-26T02:49:36Z",
+    "commit": "cee72c7273e1aa285e952df33aa101a12cc5e479",
+    "indexed_at": "2026-12-08T07:22:47Z",
     "project": "home-alonami-Documents-projects-unlupa-v2",
-    "nodes": 2780,
-    "edges": 7701,
-    "original_size": 12976128,
-    "compressed_size": 2628488,
+    "nodes": 2810,
+    "edges": 7801,
+    "original_size": 13172736,
+    "compressed_size": 2646234,
     "compression_level": 3
 }
